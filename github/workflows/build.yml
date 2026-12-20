@@ -1,0 +1,382 @@
+name: Build COSMICB APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Montar o projeto Android
+        run: |
+          mkdir -p app/src/main/java/com/cosmicb/app
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="COSMICB">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".CosmicService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating_assistant" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/cosmicb/app/MainActivity.kt <<'EOF'
+          package com.cosmicb.app
+
+          import android.app.*
+          import android.content.*
+          import android.graphics.*
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.*
+          import android.provider.Settings
+          import android.text.InputType
+          import android.view.*
+          import android.view.inputmethod.EditorInfo
+          import android.widget.*
+          import java.text.Normalizer
+          import java.text.SimpleDateFormat
+          import java.util.*
+          import kotlin.math.abs
+
+          private fun Context.dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+          private val PURPLE = Color.parseColor("#A855F7")
+          private val GREY = Color.parseColor("#8B86A8")
+
+          /* ================= TELA DE ATIVAÇÃO ================= */
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setBackgroundColor(Color.BLACK)
+                      setPadding(dp(24), dp(24), dp(24), dp(24))
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "COSMICB V1.0"; textSize = 28f; setTextColor(PURPLE); gravity = Gravity.CENTER
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "Assistente pessoal.\nPara a esfera aparecer, permita \"Exibir sobre outros apps\"."
+                      setTextColor(GREY); gravity = Gravity.CENTER; setPadding(0, dp(12), 0, dp(24))
+                  })
+                  root.addView(Button(this).apply { text = "Ativar COSMICB"; setOnClickListener { start() } })
+                  setContentView(root)
+              }
+
+              private fun start() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Ative a permissão e volte aqui.", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      return
+                  }
+                  val i = Intent(this, CosmicService::class.java)
+                  if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                  moveTaskToBack(true)
+              }
+          }
+
+          /* ================= SERVIÇO: ESFERA + CHAT ================= */
+          class CosmicService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var orbLp: WindowManager.LayoutParams
+              private lateinit var chatLp: WindowManager.LayoutParams
+              private lateinit var msgs: LinearLayout
+              private lateinit var scroll: ScrollView
+              private lateinit var input: EditText
+              private var orb: TextView? = null
+              private var chat: LinearLayout? = null
+              private var chatOn = false
+              private var terse = false
+              private val history = mutableListOf<String>()
+              private val ui = Handler(Looper.getMainLooper())
+
+              private val winType: Int
+                  @Suppress("DEPRECATION")
+                  get() = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  else WindowManager.LayoutParams.TYPE_PHONE
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val ch = "cosmicb"
+                  if (Build.VERSION.SDK_INT >= 26)
+                      getSystemService(NotificationManager::class.java)
+                          .createNotificationChannel(NotificationChannel(ch, "COSMICB", NotificationManager.IMPORTANCE_LOW))
+                  val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  val n = (if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, ch) else Notification.Builder(this))
+                      .setContentTitle("COSMICB ativo").setContentText("Toque para chamar a esfera")
+                      .setSmallIcon(android.R.drawable.ic_dialog_info).setContentIntent(pi).build()
+                  startForeground(1, n)
+
+                  orbLp = WindowManager.LayoutParams(
+                      dp(46), dp(46), winType,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(280); y = dp(200) }
+                  buildChat()
+                  showOrb()
+              }
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int { showOrb(); return START_STICKY }
+
+              override fun onDestroy() {
+                  removeOrb()
+                  chat?.let { if (it.isAttachedToWindow) wm.removeView(it) }
+                  super.onDestroy()
+              }
+
+              /* ---------- esfera ---------- */
+              private fun showOrb() {
+                  if (orb?.isAttachedToWindow == true) return
+                  val o = orb ?: TextView(this).apply {
+                      text = "COSMIC"; textSize = 7f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                      setTypeface(null, Typeface.BOLD)
+                      background = GradientDrawable(
+                          GradientDrawable.Orientation.TL_BR,
+                          intArrayOf(Color.parseColor("#E9D5FF"), PURPLE, Color.parseColor("#4C1D95"))
+                      ).apply { shape = GradientDrawable.OVAL; setStroke(dp(1), Color.parseColor("#38BDF8")) }
+                      elevation = dp(8).toFloat()
+                  }.also { orb = it; attachDrag(it) }
+                  o.visibility = View.VISIBLE
+                  wm.addView(o, orbLp)
+              }
+
+              private fun removeOrb() { orb?.let { if (it.isAttachedToWindow) wm.removeView(it) } }
+
+              private fun attachDrag(v: View) {
+                  var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false
+                  v.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = orbLp.x; oy = orbLp.y; moved = false }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = e.rawX - sx; val dy = e.rawY - sy
+                              if (abs(dx) + abs(dy) > dp(6)) moved = true
+                              if (moved) { orbLp.x = (ox + dx).toInt(); orbLp.y = (oy + dy).toInt(); wm.updateViewLayout(v, orbLp) }
+                          }
+                          MotionEvent.ACTION_UP -> if (!moved) { if (chatOn) hideChat() else showChat() }
+                      }
+                      true
+                  }
+              }
+
+              /* ---------- janela de chat ---------- */
+              private fun btn(t: String, f: () -> Unit) = Button(this).apply {
+                  text = t; isAllCaps = false; setTextColor(Color.WHITE)
+                  setBackgroundColor(Color.parseColor("#141026")); setOnClickListener { f() }
+              }
+
+              private fun buildChat() {
+                  val dm = resources.displayMetrics
+                  chatLp = WindowManager.LayoutParams(
+                      minOf(dp(330), dm.widthPixels - dp(16)), (dm.heightPixels * 0.6).toInt(), winType,
+                      WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; y = dp(16)
+                      softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                  }
+                  val c = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(10), dp(10), dp(10), dp(10))
+                      background = GradientDrawable().apply {
+                          setColor(Color.parseColor("#0B0716")); cornerRadius = dp(20).toFloat(); setStroke(dp(1), PURPLE)
+                      }
+                  }
+                  val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                  head.addView(TextView(this).apply {
+                      text = "COSMICB V1.0"; setTextColor(PURPLE); textSize = 15f; setTypeface(null, Typeface.BOLD)
+                  }, LinearLayout.LayoutParams(0, -2, 1f))
+                  head.addView(btn("–") { hideChat() })
+                  head.addView(btn("✕") { msgs.removeAllViews(); hideChat() })
+                  msgs = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  scroll = ScrollView(this).apply { addView(msgs) }
+                  input = EditText(this).apply {
+                      hint = "Escreva…"; setHintTextColor(GREY); setTextColor(Color.WHITE)
+                      inputType = InputType.TYPE_CLASS_TEXT; imeOptions = EditorInfo.IME_ACTION_SEND; setSingleLine(true)
+                      setOnEditorActionListener { _, _, _ -> send(); true }
+                  }
+                  val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                  row.addView(input, LinearLayout.LayoutParams(0, -2, 1f))
+                  row.addView(btn("Enviar") { send() })
+                  c.addView(head); c.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f)); c.addView(row)
+                  chat = c
+                  bot("Olá. Sou o COSMICB. Diga “ajuda” para ver o que já sei fazer.")
+              }
+
+              private fun showChat() {
+                  val c = chat ?: return
+                  chatOn = true; c.alpha = 0f
+                  if (!c.isAttachedToWindow) wm.addView(c, chatLp)
+                  c.animate().alpha(1f).setDuration(200).start()
+              }
+
+              private fun hideChat() {
+                  val c = chat ?: return
+                  if (!chatOn) return
+                  chatOn = false
+                  c.animate().alpha(0f).setDuration(180).withEndAction {
+                      if (!chatOn && c.isAttachedToWindow) wm.removeView(c)
+                  }.start()
+              }
+
+              private fun bubble(t: String, mine: Boolean) {
+                  val tv = TextView(this).apply {
+                      text = t; setTextColor(Color.WHITE); setPadding(dp(10), dp(6), dp(10), dp(6))
+                      background = GradientDrawable().apply {
+                          setColor(Color.parseColor(if (mine) "#5B21B6" else "#141026")); cornerRadius = dp(14).toFloat()
+                      }
+                  }
+                  val lp = LinearLayout.LayoutParams(-2, -2).apply {
+                      gravity = if (mine) Gravity.END else Gravity.START; topMargin = dp(5)
+                  }
+                  msgs.addView(tv, lp)
+                  scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+              }
+
+              private fun bot(long: String, short: String = long) {
+                  val x = if (terse) short else long
+                  ui.postDelayed({ bubble(x, false) }, 350)
+              }
+
+              private fun ask(q: String, ok: () -> Unit) {
+                  bot(q + "\n(Nada é executado sem a sua autorização.)")
+                  ui.postDelayed({
+                      val row = LinearLayout(this)
+                      row.addView(btn("Permitir") { msgs.removeView(row); bubble("Permitido", true); ok() })
+                      row.addView(btn("Cancelar") { msgs.removeView(row); bubble("Cancelado", true); bot("Cancelado. Nada foi feito.") })
+                      msgs.addView(row)
+                      scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                  }, 400)
+              }
+
+              /* ---------- inteligência (regras locais; troque por API de IA depois) ---------- */
+              private val AB = mapOf("vc" to "voce", "pq" to "porque", "tb" to "tambem", "blz" to "beleza",
+                  "obg" to "obrigado", "vlw" to "valeu", "abr" to "abrir", "hj" to "hoje", "cam" to "camera", "mic" to "microfone")
+
+              private fun norm(s: String): String =
+                  Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD)
+                      .replace(Regex("\\p{M}+"), "")
+                      .replace(Regex("(.)\\1{2,}"), "\$1\$1")
+                      .split(Regex("\\s+")).joinToString(" ") { AB[it] ?: it }
+
+              private fun send() {
+                  val t = input.text.toString().trim()
+                  if (t.isEmpty()) return
+                  input.setText(""); bubble(t, true); history.add(t); handle(t)
+              }
+
+              private fun handle(raw: String) {
+                  val n = norm(raw)
+                  fun has(vararg w: String) = w.all { n.contains(it) }
+                  val hasNum = Regex("\\d").containsMatchIn(n)
+                  when {
+                      has("desligar") || (has("desativar") && !hasNum) ->
+                          ask("Desligar o COSMICB?") { bot("Desligando. Abra o app para reativar."); ui.postDelayed({ stopSelf() }, 900) }
+                      has("desativar") -> {
+                          val m = Regex("(\\d+)\\s*(min|seg|s)").find(n)
+                          val s = (m?.groupValues?.get(1)?.toIntOrNull() ?: 30) * (if (m?.groupValues?.get(2) == "min") 60 else 1)
+                          ask("Pausar o COSMICB por $s segundos?") {
+                              bot("Pausando por $s s.")
+                              ui.postDelayed({
+                                  hideChat(); orb?.visibility = View.GONE
+                                  ui.postDelayed({ orb?.visibility = View.VISIBLE }, s * 1000L)
+                              }, 700)
+                          }
+                      }
+                      has("esconder", "esfera") || has("esconder", "orbe") -> {
+                          bot("Escondendo. Toque na notificação do COSMICB para chamar de volta.")
+                          ui.postDelayed({ hideChat(); removeOrb() }, 700)
+                      }
+                      has("fale", "menos") -> { terse = true; bot("Ok, falo menos.") }
+                      has("fale", "mais") -> { terse = false; bot("Ok, volto a explicar com mais detalhes.") }
+                      has("historico") -> bot(history.takeLast(8).joinToString("\n• ", "• ").ifEmpty { "Sem histórico." })
+                      has("conversa", "completa") -> {
+                          val dm = resources.displayMetrics
+                          chatLp.width = dm.widthPixels - dp(16); chatLp.height = (dm.heightPixels * 0.9).toInt()
+                          chat?.let { if (it.isAttachedToWindow) wm.updateViewLayout(it, chatLp) }
+                          bot("Conversa ampliada.")
+                      }
+                      has("abrir") -> openApp(n.substringAfter("abrir").trim())
+                      has("camera") || has("microfone") || has("tela") ->
+                          bot("Câmera, microfone e visão de tela entram nas próximas etapas, cada um com autorização e indicador. Ainda não estão ativos.")
+                      has("hora") -> bot("Agora são " + SimpleDateFormat("HH:mm", Locale("pt", "BR")).format(Date()) + ".")
+                      has("ajuda") -> bot("Experimente:\n• desativar cosmicb por 30 segundos\n• esconder esfera\n• mostrar histórico\n• fale menos\n• abrir chrome\n• conversa completa", "Comandos: desativar, esconder esfera, histórico, fale menos, abrir app.")
+                      Regex("\\b(oi|ola|bom dia|boa tarde|boa noite)\\b").containsMatchIn(n) -> bot("Olá. Em que posso ajudar?", "Oi.")
+                      n.split(" ").size <= 2 -> bot("Não entendi “$raw”. Quer abrir um app ou mudar algo?", "Quer abrir algo ou configurar?")
+                      else -> bot("Ainda não sei fazer isso. Quer que eu abra um app? Diga “ajuda” para ver o que funciona.", "Não sei isso ainda. Diga “ajuda”.")
+                  }
+              }
+
+              private fun openApp(name: String) {
+                  if (name.isEmpty()) { bot("Qual app você quer abrir?"); return }
+                  val pm = packageManager
+                  val li = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val hit = pm.queryIntentActivities(li, 0).firstOrNull { norm(it.loadLabel(pm).toString()).contains(name) }
+                  if (hit == null) { bot("Não achei “$name”. Qual o nome exato do app?"); return }
+                  ask("Abrir " + hit.loadLabel(pm) + "?") {
+                      pm.getLaunchIntentForPackage(hit.activityInfo.packageName)?.let {
+                          hideChat(); startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories
